@@ -244,7 +244,30 @@
       <button class="btn-year" style="border-color:#58a6ff;color:#58a6ff" onclick="openYearSummary('radar')">📡 Radar</button>
     </div>
   </div>
+  <div style="margin-top:10px"><button onclick="openSettings()">⚙ Operating hours</button></div>
   <div id="tool-signout" style="display:none;margin-top:6px"><button onclick="doSignOut()">Sign out</button></div>
+</div>
+
+<!-- Operating-hours settings modal -->
+<div class="modal-overlay" id="settings-modal" style="z-index:600">
+  <div class="modal" style="width:480px">
+    <div class="modal-header">
+      <h2>Operating hours</h2>
+      <button class="modal-close" onclick="closeModal('settings-modal')">×</button>
+    </div>
+    <div class="modal-body">
+      <p style="font-size:12px;color:var(--text-muted);margin-bottom:12px">Set the tower's scheduled open/close (local time, HHMM) for each day and the date the change takes effect. The newest effective date is used for each day, so past months keep their old hours.</p>
+      <label style="font-size:11px;text-transform:uppercase;letter-spacing:.06em;color:var(--text-muted)">Effective from</label>
+      <input type="date" id="sched-from" style="display:block;width:160px;margin:6px 0 14px;background:var(--surface2);border:1px solid var(--border-bright);color:var(--text);padding:7px 9px;border-radius:6px;outline:none;color-scheme:dark" />
+      <div id="sched-grid"></div>
+      <button class="primary" style="margin-top:12px" onclick="saveScheduleFromForm()">Save change</button>
+      <div style="margin-top:18px;font-size:11px;text-transform:uppercase;letter-spacing:.06em;color:var(--text-muted)">Scheduled changes on record</div>
+      <div id="sched-rules" style="margin-top:8px"></div>
+    </div>
+    <div class="modal-footer">
+      <button onclick="closeModal('settings-modal')">Close</button>
+    </div>
+  </div>
 </div>
 
 <!-- Year summary modal -->
@@ -284,7 +307,6 @@
     <button id="report-btn" onclick="openRadarReport()">Monthly report</button>
     <span id="cloud-status" style="display:none;font-size:11px;font-family:var(--mono);padding:4px 10px;border-radius:6px;border:1px solid var(--border);color:var(--text-muted)"></span>
     <button id="signout-btn" style="display:none" onclick="doSignOut()">Sign out</button>
-    <button class="danger-btn" onclick="confirmClear()">Clear all</button>
   </div>
 </header>
 
@@ -700,22 +722,12 @@ function render() {
       const divRow = document.createElement('tr');
       divRow.className = 'date-divider';
       divRow.innerHTML = `<td colspan="9">
-        <div class="ext-cell">
-          <div class="ext-group">
-            <span class="ext-label">Early ext (start)</span>
-            <input class="ext-input" data-date="${date}" data-ext="start"
-              value="${ext.start || ''}" placeholder="—" maxlength="4" inputmode="numeric" autocomplete="off" spellcheck="false" />
-          </div>
+        <div class="ext-cell" style="justify-content:center">
           <div class="ext-date">— ${formatDateBanner(date)} —
             <label class="bh-check" title="Tick if this day is a bank holiday (uses 0800–1800 hours)">
               <input type="checkbox" data-date="${date}" class="bh-input" ${isBankHoliday(date) ? 'checked' : ''} ${isWeekend(date) ? 'disabled' : ''} />
               Bank hol${isWeekend(date) ? ' (wknd)' : ''}
             </label>
-          </div>
-          <div class="ext-group right">
-            <span class="ext-label">Late ext (end)</span>
-            <input class="ext-input" data-date="${date}" data-ext="end"
-              value="${ext.end || ''}" placeholder="—" maxlength="4" inputmode="numeric" autocomplete="off" spellcheck="false" />
           </div>
         </div>
       </td>`;
@@ -1443,17 +1455,160 @@ function londonOffsetMinutes(dateStr) {
 
 // Normal operating hours are LOCAL: weekdays 0700–2100, weekends/bank holidays 0800–1800.
 // Logged open/close and extension times are UTC, so we return the normal open/close in UTC too.
+// Operating-hours schedule (LOCAL times). Each saved rule has an effective-from date;
+// for any day we use the newest rule whose date is on or before it ("latest is trusted").
+const DEFAULT_SCHEDULE = {
+  from: '2000-01-01',
+  dow: { 1:{open:'0700',close:'2100'}, 2:{open:'0700',close:'2100'}, 3:{open:'0700',close:'2100'},
+         4:{open:'0700',close:'2100'}, 5:{open:'0700',close:'2100'},
+         0:{open:'0800',close:'1800'}, 6:{open:'0800',close:'1800'} },
+  bh: {open:'0800',close:'1800'}
+};
+let scheduleRules = []; // user-saved effective-dated rules (each complete), ascending by 'from'
+
+function hhmmToMins(s) { return parseInt(s.slice(0,2))*60 + parseInt(s.slice(2,4)); }
+
+function getScheduleRule(dateStr) {
+  let best = DEFAULT_SCHEDULE;
+  scheduleRules.forEach(r => { if (r.from <= dateStr && r.from >= best.from) best = r; });
+  return best;
+}
+
 function usualHoursFor(dateStr) {
   const off = londonOffsetMinutes(dateStr); // local = UTC + off
-  let localOpen, localClose;
-  if (isReducedDay(dateStr)) { localOpen = 8*60; localClose = 18*60; }     // 0800–1800 local
-  else { localOpen = 7*60; localClose = 21*60; }                            // 0700–2100 local
-  // UTC = local - offset. Duration is offset-independent.
+  const rule = getScheduleRule(dateStr);
+  let t;
+  if (isBankHoliday(dateStr) && rule.bh) t = rule.bh;
+  else {
+    const dow = new Date(Date.UTC(...dateStr.split('-').map((v,i)=>i===1?Number(v)-1:Number(v)))).getUTCDay();
+    t = (rule.dow && (rule.dow[dow] || rule.dow[String(dow)])) || DEFAULT_SCHEDULE.dow[dow];
+  }
+  const localOpen = hhmmToMins(t.open), localClose = hhmmToMins(t.close);
   return { openMins: localOpen - off, closeMins: localClose - off, totalMins: localClose - localOpen };
 }
 
+async function loadSchedule() {
+  if (CLOUD_ENABLED && cloudUser) {
+    try { const { data } = await supa.from('app_settings').select('value').eq('key','schedule').maybeSingle(); if (data && Array.isArray(data.value)) scheduleRules = data.value; } catch(e){}
+  } else {
+    try { const r = localStorage.getItem('schedule_rules'); if (r) scheduleRules = JSON.parse(r) || []; } catch(e){}
+  }
+  scheduleRules.sort((a,b)=>a.from.localeCompare(b.from));
+}
+async function saveSchedule() {
+  scheduleRules.sort((a,b)=>a.from.localeCompare(b.from));
+  try { localStorage.setItem('schedule_rules', JSON.stringify(scheduleRules)); } catch(e){}
+  if (CLOUD_ENABLED && cloudUser) {
+    try { await supa.from('app_settings').upsert({ key:'schedule', value: scheduleRules, updated_at: new Date().toISOString() }, { onConflict:'key' }); } catch(e){}
+  }
+}
+
+const DOW_ORDER = [[1,'Mon'],[2,'Tue'],[3,'Wed'],[4,'Thu'],[5,'Fri'],[6,'Sat'],[0,'Sun']];
+function timeField(id, val) {
+  return `<input id="${id}" maxlength="4" inputmode="numeric" value="${val||''}" placeholder="HHMM" autocomplete="off" oninput="this.value=this.value.replace(/\\D/g,'')" style="width:62px;text-align:center;background:var(--surface2);border:1px solid var(--border-bright);color:var(--text);font-family:var(--sans);font-weight:600;padding:5px 6px;border-radius:5px;outline:none" />`;
+}
+function openSettings() {
+  const today = todayStr();
+  document.getElementById('sched-from').value = today;
+  const rule = getScheduleRule(today);
+  let html = '<table style="width:100%;border-collapse:collapse"><tr><th style="text-align:left;font-size:11px;color:var(--text-muted);padding:4px">Day</th><th style="font-size:11px;color:var(--text-muted);padding:4px">Open</th><th style="font-size:11px;color:var(--text-muted);padding:4px">Close</th></tr>';
+  DOW_ORDER.forEach(([d,label]) => {
+    const t = (rule.dow && (rule.dow[d] || rule.dow[String(d)])) || DEFAULT_SCHEDULE.dow[d];
+    html += `<tr><td style="padding:4px;font-weight:600">${label}</td><td style="padding:4px;text-align:center">${timeField('sched-'+d+'-open', t.open)}</td><td style="padding:4px;text-align:center">${timeField('sched-'+d+'-close', t.close)}</td></tr>`;
+  });
+  const bh = rule.bh || DEFAULT_SCHEDULE.bh;
+  html += `<tr><td style="padding:4px;font-weight:600;color:var(--warning)">Bank hol</td><td style="padding:4px;text-align:center">${timeField('sched-bh-open', bh.open)}</td><td style="padding:4px;text-align:center">${timeField('sched-bh-close', bh.close)}</td></tr>`;
+  html += '</table>';
+  document.getElementById('sched-grid').innerHTML = html;
+  renderRuleList();
+  document.getElementById('settings-modal').classList.add('open');
+}
+function renderRuleList() {
+  const el = document.getElementById('sched-rules');
+  if (!scheduleRules.length) { el.innerHTML = '<div style="font-size:12px;color:var(--text-dim)">None yet — the built-in defaults apply (Mon–Fri 0700–2100, Sat/Sun &amp; BH 0800–1800).</div>'; return; }
+  el.innerHTML = scheduleRules.slice().reverse().map((r,i) => {
+    const realIdx = scheduleRules.length - 1 - i;
+    const summary = DOW_ORDER.map(([d,l]) => { const t=(r.dow[d]||r.dow[String(d)]); return `${l} ${t.open}-${t.close}`; }).join(', ');
+    return `<div style="font-size:11px;background:var(--surface2);border:1px solid var(--border);border-radius:6px;padding:7px 9px;margin-bottom:5px;display:flex;justify-content:space-between;gap:8px;align-items:flex-start">
+      <div><b>From ${r.from}</b><br><span style="color:var(--text-muted)">${summary}; BH ${r.bh.open}-${r.bh.close}</span></div>
+      <button onclick="deleteScheduleRule(${realIdx})" style="border:none;color:var(--danger);font-size:14px;padding:0 4px;background:none">✕</button>
+    </div>`;
+  }).join('');
+}
+function saveScheduleFromForm() {
+  const from = document.getElementById('sched-from').value;
+  if (!from) { alert('Pick an effective-from date.'); return; }
+  const dow = {};
+  for (const [d] of DOW_ORDER) {
+    const o = document.getElementById('sched-'+d+'-open').value, cl = document.getElementById('sched-'+d+'-close').value;
+    if (!validateTime(o) || !validateTime(cl)) { alert('Enter valid HHMM times (00–23 / 00–59) for every day.'); return; }
+    dow[d] = { open:o, close:cl };
+  }
+  const bho = document.getElementById('sched-bh-open').value, bhc = document.getElementById('sched-bh-close').value;
+  if (!validateTime(bho) || !validateTime(bhc)) { alert('Enter valid HHMM bank-holiday times.'); return; }
+  const rule = { from, dow, bh:{open:bho, close:bhc} };
+  const existing = scheduleRules.findIndex(r => r.from === from);
+  if (existing >= 0) scheduleRules[existing] = rule; else scheduleRules.push(rule);
+  saveSchedule();
+  renderRuleList();
+  alert('Saved. These hours apply from ' + from + ' onward.');
+}
+function deleteScheduleRule(idx) {
+  if (!confirm('Delete this scheduled change?')) return;
+  scheduleRules.splice(idx, 1);
+  saveSchedule();
+  renderRuleList();
+}
+
 // Compute per-day radar open/close totals for a given month key 'YYYY-MM'.
-function computeRadarMonthly(monthKey) {
+// Compute total OPEN minutes per date from a set of rows (pairs open->close).
+function openMinsByDateFromRows(srcRows, monthKey) {
+  const ev = {};
+  srcRows.forEach(row => {
+    if (!row.date || !row.date.startsWith(monthKey)) return;
+    if (!row.time || !validateTime(row.time)) return;
+    if (row.radarOpen) (ev[row.date] = ev[row.date] || []).push({ type:'open', mins: timeToMins(row.time) });
+    else if (row.radarClose) (ev[row.date] = ev[row.date] || []).push({ type:'close', mins: timeToMins(row.time) });
+  });
+  const out = {};
+  Object.keys(ev).forEach(date => {
+    const evts = ev[date].slice().sort((a,b)=>a.mins-b.mins); // time order
+    let total = 0, cur = null;
+    evts.forEach(e => {
+      if (e.type === 'open') { if (cur === null) cur = e.mins; }
+      else { if (cur !== null) { let end = e.mins; if (end < cur) end += 1440; total += end - cur; cur = null; } }
+    });
+    out[date] = total;
+  });
+  return out;
+}
+
+// Fetch a tool's rows for a given month (live if current month, else archive).
+async function fetchToolRowsForMonth(tool, monthKey) {
+  const currentMonth = todayStr().slice(0,7);
+  let srcRows = [];
+  if (CLOUD_ENABLED && cloudUser) {
+    if (monthKey === currentMonth) {
+      try { const { data } = await supa.from('shared_logs').select('data').eq('tool', tool).maybeSingle(); if (data && data.data && data.data.rows) srcRows = srcRows.concat(data.data.rows); } catch(e){}
+    }
+    try { const { data } = await supa.from('archived_logs').select('data').eq('tool', tool).eq('month', monthKey).maybeSingle(); if (data && data.data && data.data.rows) srcRows = srcRows.concat(data.data.rows); } catch(e){}
+  } else {
+    if (monthKey === currentMonth) { try { const r = localStorage.getItem(storageKeyFor(tool)); const o = r?JSON.parse(r):null; if (o && o.rows) srcRows = srcRows.concat(o.rows); } catch(e){} }
+    try { const r = localStorage.getItem(archiveKeyLocal(tool, monthKey)); const o = r?JSON.parse(r):null; if (o && o.rows) srcRows = srcRows.concat(o.rows); } catch(e){}
+  }
+  const byId = {}; srcRows.forEach(r => byId[r.id] = r);
+  return Object.values(byId);
+}
+
+async function computeRadarMonthly(monthKey) {
+  // When viewing RADAR, the available window = the TOWER's actual open time per day.
+  // When viewing TOWER, available = the tower's scheduled hours (coverage benchmark).
+  let towerOpenByDate = null;
+  if (currentTool === 'radar') {
+    const towerRows = await fetchToolRowsForMonth('tower', monthKey);
+    towerOpenByDate = openMinsByDateFromRows(towerRows, monthKey);
+  }
+
   // Gather events per date, in row order
   const byDate = {}; // date -> [{type:'open'|'close', mins}]
   rows.forEach(row => {
@@ -1486,23 +1641,13 @@ function computeRadarMonthly(monthKey) {
       }
     });
     const usual = usualHoursFor(date);
-    // Extensions come from the date-line boxes: an early start time before normal open,
-    // and a late end time after normal close.
-    const ext = dayExtensions[date] || {};
-    const extStart = (ext.start && validateTime(ext.start)) ? timeToMins(ext.start) : null;
-    const extEnd   = (ext.end   && validateTime(ext.end))   ? timeToMins(ext.end)   : null;
-    const morningExt = (extStart !== null && extStart < usual.openMins) ? (usual.openMins - extStart) : 0;
-    const eveningExt = (extEnd   !== null && extEnd   > usual.closeMins) ? (extEnd - usual.closeMins) : 0;
-    const extension = morningExt + eveningExt;
-    // Total time the radar is available to be open = normal window + extensions
-    const available = usual.totalMins + extension;
+    // Available = tower's actual open time (radar), or scheduled tower hours (tower view).
+    const available = (towerOpenByDate !== null) ? (towerOpenByDate[date] || 0) : usual.totalMins;
     // Total time closed = available minus time actually open (never below zero)
     const closed = Math.max(0, available - total);
     days.push({
       date, openMins, closeMins,
       total, available, closed,
-      morningExt, eveningExt, extension,
-      extStart, extEnd,
       usual: usual.totalMins, reduced: isReducedDay(date)
     });
   });
@@ -1510,8 +1655,7 @@ function computeRadarMonthly(monthKey) {
   const totOpen      = days.reduce((s,d)=>s+d.total,0);
   const totClosed    = days.reduce((s,d)=>s+d.closed,0);
   const totAvailable = days.reduce((s,d)=>s+d.available,0);
-  const totExt       = days.reduce((s,d)=>s+d.extension,0);
-  return { days, totOpen, totClosed, totAvailable, totExt };
+  return { days, totOpen, totClosed, totAvailable };
 }
 
 function fmtMins(m) {
@@ -1532,13 +1676,14 @@ function prevMonthKey() {
 function openRadarReport() {
   const inp = document.getElementById('radar-report-month');
   if (!inp.value) inp.value = prevMonthKey();
-  renderRadarReport();
   document.getElementById('radar-report-modal').classList.add('open');
+  renderRadarReport();
 }
 
-function renderRadarReport() {
+async function renderRadarReport() {
   const monthKey = document.getElementById('radar-report-month').value || prevMonthKey();
-  const { days, totOpen, totClosed, totAvailable, totExt } = computeRadarMonthly(monthKey);
+  document.getElementById('radar-report-body').innerHTML = '<p style="color:var(--text-muted);font-size:13px">Loading…</p>';
+  const { days, totOpen, totClosed, totAvailable } = await computeRadarMonthly(monthKey);
   let html = '';
   if (days.length === 0) {
     html = '<p style="color:var(--text-muted);font-size:13px">No radar open/close events logged for this month.</p>';
@@ -1546,45 +1691,41 @@ function renderRadarReport() {
     const dayNames = ['Sun','Mon','Tue','Wed','Thu','Fri','Sat'];
     html += `<table class="export-table report-table"><thead><tr>
       <th>Date</th><th>Day</th><th>Open</th><th>Close</th>
-      <th title="Early extension (UTC)">Early ext (z)</th><th title="Late extension (UTC)">Late ext (z)</th>
-      <th title="Total time available to be open">Available</th>
+      <th title="Total time available to be open (tower hours)">Available</th>
       <th style="color:#3fb950">Total open</th><th style="color:#ff8a80">Total closed</th></tr></thead><tbody>`;
     days.forEach(d => {
       const [y,mo,da] = d.date.split('-').map(Number);
       const dn = dayNames[new Date(Date.UTC(y,mo-1,da)).getUTCDay()];
       const dayLabel = d.reduced ? `${dn}*` : dn;
-      const early = d.morningExt > 0 ? `<span style="color:#f0c040">${fmtMins(d.morningExt)}</span>` : '—';
-      const late  = d.eveningExt > 0 ? `<span style="color:#f0c040">${fmtMins(d.eveningExt)}</span>` : '—';
       html += `<tr>
         <td>${d.date}</td><td>${dayLabel}</td>
         <td>${fmtMins(d.openMins)}</td><td>${fmtMins(d.closeMins)}</td>
-        <td>${early}</td><td>${late}</td>
         <td>${fmtMins(d.available)}</td>
         <td style="color:#3fb950">${fmtMins(d.total)}</td>
         <td style="color:#ff8a80">${fmtMins(d.closed)}</td></tr>`;
     });
     html += `</tbody><tfoot><tr style="border-top:2px solid var(--border-bright)">
-      <td colspan="6" style="text-align:right;font-weight:600">Month totals</td>
+      <td colspan="4" style="text-align:right;font-weight:600">Month totals</td>
       <td style="font-weight:600;color:var(--accent)">${fmtMins(totAvailable)}</td>
       <td style="font-weight:600;color:#3fb950">${fmtMins(totOpen)}</td>
       <td style="font-weight:600;color:#ff8a80">${fmtMins(totClosed)}</td></tr></tfoot></table>`;
-    html += `<p style="font-size:11px;color:var(--text-dim);margin-top:10px">* reduced-hours day (weekend / bank holiday), usual <b>0800–1800 local</b>. Weekdays usual <b>0700–2100 local</b>. Logged open/close and extension times are <b>UTC (z)</b>; normal hours are converted from local (BST/GMT) automatically for the date.<br>
-      <b>Early / Late ext</b> = extension amounts from the date-line boxes (entered in UTC/z). <b>Available</b> = usual hours + extensions. <b>Total open</b> = logged open time. <b>Total closed</b> = available − open.</p>`;
+    html += `<p style="font-size:11px;color:var(--text-dim);margin-top:10px">* reduced-hours day (weekend / bank holiday), usual <b>0800–1800 local</b>. Weekdays usual <b>0700–2100 local</b>. Times are <b>UTC (z)</b>; the tower's normal hours are converted from local (BST/GMT) automatically.<br>
+      <b>Available</b> = ${currentTool === 'radar' ? 'the time the TOWER was open that day (from the tower log)' : "the tower's scheduled operating hours"}. <b>Total open</b> = logged open time. <b>Total closed</b> = available − open.</p>`;
   }
   document.getElementById('radar-report-body').innerHTML = html;
 }
 
-function exportRadarReportCSV() {
+async function exportRadarReportCSV() {
   const monthKey = document.getElementById('radar-report-month').value || prevMonthKey();
-  const { days, totOpen, totClosed, totAvailable, totExt } = computeRadarMonthly(monthKey);
+  const { days, totOpen, totClosed, totAvailable } = await computeRadarMonthly(monthKey);
   const dayNames = ['Sun','Mon','Tue','Wed','Thu','Fri','Sat'];
-  let csv = 'Date,Day,Open (z),Close (z),Early Ext (h:mm),Late Ext (h:mm),Available (h:mm),Total Open (h:mm),Total Closed (h:mm)\n';
+  let csv = 'Date,Day,Open (z),Close (z),Available (h:mm),Total Open (h:mm),Total Closed (h:mm)\n';
   days.forEach(d => {
     const [y,mo,da] = d.date.split('-').map(Number);
     const dn = dayNames[new Date(Date.UTC(y,mo-1,da)).getUTCDay()] + (d.reduced ? '*' : '');
-    csv += `${d.date},${dn},${fmtMins(d.openMins)},${fmtMins(d.closeMins)},${fmtMins(d.morningExt)},${fmtMins(d.eveningExt)},${fmtMins(d.available)},${fmtMins(d.total)},${fmtMins(d.closed)}\n`;
+    csv += `${d.date},${dn},${fmtMins(d.openMins)},${fmtMins(d.closeMins)},${fmtMins(d.available)},${fmtMins(d.total)},${fmtMins(d.closed)}\n`;
   });
-  csv += `,,,,,TOTAL,${fmtMins(totAvailable)},${fmtMins(totOpen)},${fmtMins(totClosed)}\n`;
+  csv += `,,,TOTAL,${fmtMins(totAvailable)},${fmtMins(totOpen)},${fmtMins(totClosed)}\n`;
   downloadCSV(csv, `radar_report_${monthKey}.csv`);
 }
 
@@ -1729,6 +1870,7 @@ async function onLoggedIn(user) {
   document.getElementById('signout-btn').style.display = 'inline-block';
   const who = user && user.email ? user.email.split('@')[0] : '';
   setCloudStatus('SIGNED IN' + (who ? ' · ' + who : ''), 'var(--success)');
+  await loadSchedule();
   showToolSelection();
 }
 
@@ -2208,7 +2350,7 @@ if (CLOUD_ENABLED) {
   supa.auth.getSession().then(({ data }) => { if (data.session) onLoggedIn(data.session.user); });
 } else {
   // Local-only mode (no login) — go straight to the tool picker.
-  showToolSelection();
+  loadSchedule().then(showToolSelection);
 }
 </script>
 </body>
