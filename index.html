@@ -1,6 +1,13 @@
 <!DOCTYPE html>
 <html lang="en">
 <head>
+<script>
+/*  ┌────────────────────────────────────────────────────────────────────┐
+    │  PASTE YOUR SUPABASE DETAILS ON THE NEXT TWO LINES — the only edit   │
+    └────────────────────────────────────────────────────────────────────┘ */
+const SUPABASE_URL      = 'https://pnbuauhiubfgjqtjhjyh.supabase.co';   // e.g. 'https://abcdxyz.supabase.co'
+const SUPABASE_ANON_KEY = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6InBuYnVhdWhpdWJmZ2pxdGpoanloIiwicm9sZSI6ImFub24iLCJpYXQiOjE3ODUxNzk0MDksImV4cCI6MjEwMDc1NTQwOX0.NNsnuZof-QKnB95vDUEupwhTky04rcV6LU6LWOoDDVM';   // your project's anon/public key
+</script>
 <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
@@ -427,6 +434,7 @@
 </div>
 
 <script>
+// Supabase keys are set at the very top of this file (lines 2-3).
 let currentTool = null; // 'tower' | 'radar'
 function toolLabel() { return currentTool === 'tower' ? 'Tower' : 'Radar'; }
 function storageKeyFor(tool) { return tool === 'tower' ? 'tower_log_v2' : 'radar_log_v1'; }
@@ -1293,30 +1301,40 @@ function minsToHHMM(mins) {
 let lastSummaryMonth = null;
 
 async function openSummary() {
-  // Show ONLY the current selected month (or the archived month being viewed).
-  const targetMonth = (viewingArchive && currentArchiveMonth) ? currentArchiveMonth : todayStr().slice(0,7);
-  lastSummaryMonth = targetMonth;
-  const summary = calcSummary(rows); // live rows (or the loaded archive rows)
-  const monthData = summary[targetMonth] || {};
-  const entries = Object.entries(monthData).sort((a,b)=>b[1].mins-a[1].mins);
-  let html = `<div style="font-size:12px;font-weight:700;letter-spacing:.06em;color:var(--accent);margin-bottom:10px">${targetMonth}</div>`;
-  if (entries.length === 0) {
-    html += '<p style="color:var(--text-muted);font-size:13px">No complete entries for this month yet.</p>';
+  // Show the month(s) actually in the current log (or the archived month being viewed).
+  const summary = calcSummary(rows);
+  const months = (viewingArchive && currentArchiveMonth)
+    ? [currentArchiveMonth]
+    : Object.keys(summary).sort();
+  lastSummaryMonth = months.length ? months[months.length-1] : todayStr().slice(0,7);
+  let html = '';
+  if (months.length === 0 || months.every(m => !summary[m])) {
+    html = '<p style="color:var(--text-muted);font-size:13px">No complete entries in this log yet.</p>';
   } else {
-    html += `<table class="export-table"><thead><tr><th>Controller</th><th>Total time</th><th style="color:#c08af0">OJTI</th></tr></thead><tbody>`;
-    entries.forEach(([ctrl, rec]) => {
-      const ojtiCell = rec.ojti > 0 ? minsToHHMM(rec.ojti) : '—';
-      html += `<tr><td>${ctrl}</td><td>${minsToHHMM(rec.mins)}</td><td style="color:#c08af0">${ojtiCell}</td></tr>`;
+    months.forEach(month => {
+      const monthData = summary[month] || {};
+      const entries = Object.entries(monthData).sort((a,b)=>b[1].mins-a[1].mins);
+      if (entries.length === 0) return;
+      html += `<div style="font-size:12px;font-weight:700;letter-spacing:.06em;color:var(--accent);margin:4px 0 10px">${month}</div>`;
+      html += `<table class="export-table" style="margin-bottom:16px"><thead><tr><th>Controller</th><th>Total time</th><th style="color:#c08af0">OJTI</th></tr></thead><tbody>`;
+      entries.forEach(([ctrl, rec]) => {
+        const ojtiCell = rec.ojti > 0 ? minsToHHMM(rec.ojti) : '—';
+        html += `<tr><td>${ctrl}</td><td>${minsToHHMM(rec.mins)}</td><td style="color:#c08af0">${ojtiCell}</td></tr>`;
+      });
+      html += `</tbody></table>`;
     });
-    html += `</tbody></table>`;
+    if (!html) html = '<p style="color:var(--text-muted);font-size:13px">No complete entries in this log yet.</p>';
   }
   document.getElementById('summary-body').innerHTML = html;
   document.getElementById('summary-modal').classList.add('open');
 }
 
 async function exportSummaryCSV() {
-  const targetMonth = (viewingArchive && currentArchiveMonth) ? currentArchiveMonth : todayStr().slice(0,7);
   const summary = calcSummary(rows);
+  const present = Object.keys(summary).sort();
+  const targetMonth = (viewingArchive && currentArchiveMonth)
+    ? currentArchiveMonth
+    : (present.length ? present[present.length-1] : todayStr().slice(0,7));
   const monthData = summary[targetMonth] || {};
   const fmt = v => `${Math.floor(v/60)}:${pad(v%60)}`;
   let csv = 'Controller,Total (h:mm),OJTI (h:mm)\n';
@@ -1814,13 +1832,6 @@ document.addEventListener('keydown', e => {
   if (e.key === 'Escape') document.querySelectorAll('.modal-overlay').forEach(m => m.classList.remove('open'));
 });
 
-// ═════════════════════════════════════════════════════════════════════════
-// CLOUD SYNC + LOGIN  (Supabase).  OPTIONAL — leave keys blank to run local-only.
-// To enable: create a free Supabase project, then paste the two values below.
-// Setup SQL + steps are in the notes accompanying this file.
-// ═════════════════════════════════════════════════════════════════════════
-const SUPABASE_URL      = 'https://pnbuauhiubfgjqtjhjyh.supabase.co';   // e.g. 'https://abcdxyz.supabase.co'
-const SUPABASE_ANON_KEY = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6InBuYnVhdWhpdWJmZ2pxdGpoanloIiwicm9sZSI6ImFub24iLCJpYXQiOjE3ODUxNzk0MDksImV4cCI6MjEwMDc1NTQwOX0.NNsnuZof-QKnB95vDUEupwhTky04rcV6LU6LWOoDDVM';   // your project's anon/public key
 const CLOUD_ENABLED     = !!(SUPABASE_URL && SUPABASE_ANON_KEY && window.supabase);
 
 let supa = null, cloudUser = null, cloudSaveTimer = null, handlingLoss = false;
@@ -1905,19 +1916,8 @@ async function cloudLoad() {
 
 // Self-heal: if a month is already in the archive but still sitting in the live log,
 // remove it from the live log (its data is safe in the archive). Keeps the newest month.
-async function pruneAlreadyArchived() {
-  const monthsLive = [...new Set(rows.map(r => (r.date || '').slice(0,7)).filter(Boolean))];
-  if (monthsLive.length <= 1) return;
-  let archived;
-  try { archived = new Set(await listArchivedMonths(currentTool)); } catch(e){ return; }
-  const newest = monthsLive.slice().sort().pop();
-  const prune = monthsLive.filter(m => m !== newest && archived.has(m));
-  if (!prune.length) return;
-  rows = rows.filter(r => !prune.includes((r.date || '').slice(0,7)));
-  Object.keys(dayExtensions).forEach(d => { if (prune.includes(d.slice(0,7))) delete dayExtensions[d]; });
-  Object.keys(bankHolidays).forEach(d => { if (prune.includes(d.slice(0,7))) delete bankHolidays[d]; });
-  await cloudSave();
-}
+// Intentionally disabled: the log is ONLY ever changed by human input, never automatically.
+async function pruneAlreadyArchived() { /* no-op by design */ }
 
 function scheduleCloudSave() {
   if (!CLOUD_ENABLED || !cloudUser) return;
@@ -2290,7 +2290,6 @@ async function selectTool(tool) {
   rows = []; dayExtensions = {}; bankHolidays = {}; render(); // clear any stale view first
   if (CLOUD_ENABLED && cloudUser) {
     await cloudLoad();
-    await pruneAlreadyArchived();
     startRealtime();
   } else {
     load();
