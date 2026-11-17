@@ -250,6 +250,7 @@ const SUPABASE_ANON_KEY = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBh
       <button class="btn-year" style="border-color:#e3b341;color:#e3b341" onclick="openYearSummary('tower')">🗼 Tower</button>
       <button class="btn-year" style="border-color:#58a6ff;color:#58a6ff" onclick="openYearSummary('radar')">📡 Radar</button>
     </div>
+    <button id="recalc-btn" onclick="rebuildAllTotals()" style="margin-top:8px;font-size:11px;padding:5px 10px">↻ Recalculate year totals</button>
   </div>
   <div style="margin-top:10px"><button onclick="openSettings()">⚙ Operating hours</button></div>
   <div id="tool-signout" style="display:none;margin-top:6px"><button onclick="doSignOut()">Sign out</button></div>
@@ -1335,12 +1336,71 @@ async function exportSummaryCSV() {
   const targetMonth = (viewingArchive && currentArchiveMonth)
     ? currentArchiveMonth
     : (present.length ? present[present.length-1] : todayStr().slice(0,7));
-  const monthData = summary[targetMonth] || {};
-  const fmt = v => `${Math.floor(v/60)}:${pad(v%60)}`;
-  let csv = 'Controller,Total (h:mm),OJTI (h:mm)\n';
-  Object.entries(monthData).sort().forEach(([ctrl, rec]) => {
-    csv += `${ctrl},${fmt(rec.mins)},${rec.ojti>0?fmt(rec.ojti):''}\n`;
+  const hhmm = m => (m === null || m === undefined) ? '' : pad(Math.floor((m % 1440)/60)) + ':' + pad(m % 60);
+  const durhhmm = m => pad(Math.floor(m/60)) + ':' + pad(m % 60);
+
+  // All OJTI windows in the month
+  const windows = [];
+  rows.forEach(r => {
+    if (!r.date || r.date.slice(0,7) !== targetMonth) return;
+    [['ojtiIn','ojtiOut'],['ojtiIn2','ojtiOut2']].forEach(([iF,oF]) => {
+      if (r[iF] && r[oF] && validateTime(r[iF]) && validateTime(r[oF])) {
+        const a = timeToMins(r[iF]), b = timeToMins(r[oF]);
+        if (b > a) windows.push({ date: r.date, start: a, end: b });
+      }
+    });
   });
+
+  // Every seat session grouped by controller, each with its OJTI overlaps
+  const shifts = buildControllerShifts(rows);
+  const byCtrl = {};
+  Object.entries(shifts).forEach(([ctrl, recs]) => {
+    recs.forEach(r => {
+      if (!r.date || r.date.slice(0,7) !== targetMonth) return;
+      const sm = timeToMins(r.start); let em = timeToMins(r.end); if (em < sm) em += 1440;
+      const oj = [];
+      windows.forEach(w => {
+        if (w.date !== r.date) return;
+        const lo = Math.max(sm, w.start), hi = Math.min(em, w.end);
+        if (hi > lo) oj.push({ start: lo, end: hi, dur: hi - lo });
+      });
+      oj.sort((a,b)=>a.start-b.start);
+      (byCtrl[ctrl] = byCtrl[ctrl] || []).push({ sm, em, dur: r.durMins, date: r.date, oj });
+    });
+  });
+  const ctrls = Object.keys(byCtrl).sort();
+  ctrls.forEach(ctrl => byCtrl[ctrl].sort((a,b)=> a.date.localeCompare(b.date) || a.sm-b.sm));
+
+  // Each controller owns a block of 9 columns; sessions stack one under the other.
+  const FIELDS = ['Start','End','Duration','OJTI Start 1','OJTI End 1','OJTI 1 Duration','OJTI Start 2','OJTI End 2','OJTI 2 Duration'];
+  const BLANK = ['','','','','','','','',''];
+  const maxRows = Math.max(0, ...ctrls.map(c2 => byCtrl[c2].length));
+
+  const line = cells => cells.join(',') + '\n';
+  let csv = `${targetMonth}\n`;
+  // Row 1: initials across the top (each over its 9-column block)
+  csv += line(ctrls.flatMap(ctrl => [ctrl,'','','','','','','','']));
+  // Row 2: field headers repeated per controller
+  csv += line(ctrls.flatMap(() => FIELDS));
+  // Session rows (one under the other)
+  for (let i = 0; i < maxRows; i++) {
+    csv += line(ctrls.flatMap(ctrl => {
+      const s2 = byCtrl[ctrl][i];
+      if (!s2) return BLANK;
+      const o1 = s2.oj[0], o2 = s2.oj[1];
+      return [hhmm(s2.sm), hhmm(s2.em), durhhmm(s2.dur),
+        o1?hhmm(o1.start):'', o1?hhmm(o1.end):'', o1?durhhmm(o1.dur):'',
+        o2?hhmm(o2.start):'', o2?hhmm(o2.end):'', o2?durhhmm(o2.dur):''];
+    }));
+  }
+  // Total at the bottom: total duration + total OJTI per controller
+  csv += line(ctrls.flatMap(ctrl => {
+    let d = 0, o = 0;
+    byCtrl[ctrl].forEach(s2 => { d += s2.dur; s2.oj.forEach(x => o += x.dur); });
+    // Combined OJTI (window 1 + window 2) shown under the OJTI 2 Duration column
+    return ['TOTAL','', durhhmm(d),'','','','','', durhhmm(o)];
+  }));
+
   downloadCSV(csv, `controller_summary_${targetMonth}.csv`);
 }
 
@@ -1382,8 +1442,11 @@ function ojtiOverlapForSession(sStart, sEnd, sDate, windows) {
 function buildControllerShifts(rowsArg) {
   const src = rowsArg || rows;
   const shifts = {}; // ctrl -> array of {date, start, end, durMins, ojtiMins}
-  const towStart = {}; // ctrl -> { time, date, row }
-  src.forEach((row, idx) => {
+  const sessions = [];  // every seat session: { ctrl, date, start, end }  (mins, end may exceed 1440)
+  const towStart = {}; // ctrl -> { time, date }
+
+  // Pass 1: build the seat sessions (TOW -> matching HOW) and the shift records.
+  src.forEach(row => {
     if (row.how && row.time && validateTime(row.time)) {
       const ctrl = row.how;
       const startEntry = towStart[ctrl];
@@ -1393,23 +1456,42 @@ function buildControllerShifts(rowsArg) {
         if (startMins !== null && endMins !== null) {
           if (endMins < startMins) endMins += 24 * 60;
           if (!shifts[ctrl]) shifts[ctrl] = [];
-          // OJTI is entered on the SAME line the controller took the seat (their TOW row),
-          // and credited entirely to that controller.
-          const ojtiMins = rowOjtiMins(startEntry.row);
-          shifts[ctrl].push({
+          const rec = {
             date: startEntry.date || row.date,
             start: startEntry.time,
             end: row.time,
             durMins: endMins - startMins,
-            ojtiMins: ojtiMins > 0 ? ojtiMins : null
-          });
+            ojtiMins: 0
+          };
+          shifts[ctrl].push(rec);
+          sessions.push({ ctrl, date: startEntry.date || row.date, start: startMins, end: endMins, rec });
         }
       }
     }
     if (row.tow && row.time && validateTime(row.time)) {
-      towStart[row.tow] = { time: row.time, date: row.date, row: row };
+      towStart[row.tow] = { time: row.time, date: row.date };
     }
   });
+
+  // Pass 2: take every OJTI in/out window and split it across whichever seat
+  // session(s) were actually occupied during that window — crediting each
+  // controller only for the overlap, not the whole window.
+  src.forEach(row => {
+    if (!row.date) return;
+    [['ojtiIn','ojtiOut'],['ojtiIn2','ojtiOut2']].forEach(([iF,oF]) => {
+      if (!row[iF] || !row[oF] || !validateTime(row[iF]) || !validateTime(row[oF])) return;
+      let a = timeToMins(row[iF]); let b = timeToMins(row[oF]);
+      if (b <= a) return; // ignore same-time or reversed
+      sessions.forEach(s => {
+        if (s.date !== row.date) return;
+        const lo = Math.max(s.start, a), hi = Math.min(s.end, b);
+        if (hi > lo) s.rec.ojtiMins += (hi - lo);
+      });
+    });
+  });
+
+  // Normalise: null when a shift ended up with no OJTI
+  Object.values(shifts).forEach(recs => recs.forEach(r => { if (!r.ojtiMins) r.ojtiMins = null; }));
   return shifts;
 }
 
@@ -1999,6 +2081,37 @@ function applyToolLabels() {
 // ─── Fast totals cache (tiny per-month per-controller hours + OJTI) ────────
 // So the year view never has to load every month's full log.
 function totalsKeyLocal(tool, month) { return 'totals_' + tool + '_' + month; }
+
+// One-time (human-triggered) recalculation of the fast year-totals cache from the
+// stored logs, using the current OJTI split logic. Touches ONLY the totals cache —
+// never the log entries themselves.
+async function rebuildAllTotals() {
+  if (!confirm('Recalculate all year totals from the stored logs?\n\nThis updates only the totals cache (used by the year view) — it does NOT change any log entries.')) return;
+  const btn = document.getElementById('recalc-btn');
+  if (btn) { btn.disabled = true; btn.textContent = 'Recalculating…'; }
+  try {
+    for (const tool of ['tower','radar']) {
+      // Live log for this tool
+      let liveRows = [];
+      if (CLOUD_ENABLED && cloudUser) {
+        try { const { data } = await supa.from('shared_logs').select('data').eq('tool', tool).maybeSingle(); if (data && data.data && data.data.rows) liveRows = data.data.rows; } catch(e){}
+      } else {
+        try { const r = localStorage.getItem(storageKeyFor(tool)); const o = r?JSON.parse(r):null; if (o && o.rows) liveRows = o.rows; } catch(e){}
+      }
+      if (liveRows.length) await saveMonthTotals(tool, calcSummary(liveRows));
+      // Every archived month for this tool
+      const months = await listArchivedMonths(tool);
+      for (const m of months) {
+        const d = await loadArchivedMonth(tool, m);
+        if (d && d.rows) await saveMonthTotals(tool, calcSummary(d.rows));
+      }
+    }
+    alert('Year totals recalculated — the year view now reflects the OJTI split for all months.');
+  } catch (e) {
+    alert('Could not finish recalculating. Check your connection and try again.');
+  }
+  if (btn) { btn.disabled = false; btn.textContent = '↻ Recalculate year totals'; }
+}
 
 function monthTotalsFromRows(rowsArr) {
   // returns { 'YYYY-MM': { ctrl: {mins, ojti} } }
